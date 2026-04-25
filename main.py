@@ -44,7 +44,9 @@ print("--- End Debugging .env loading ---", file=sys.stderr)
 # Your existing imports (ensure they are below the .env loading and debugging)
 from agent.plant_agent import PlantRecommendationAgent
 from models.schemas import ChatRequest, ChatResponse
-from config.firebase_config import FirebaseConfig # Ensure Firebase is initialized
+from config.firebase_config import FirebaseConfig
+from tools.eval_logger import get_stats, get_recent_interactions
+from typing import Optional
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -115,8 +117,8 @@ async def chat_with_plant_agent(request: ChatRequest = Body(...)):
         # Get recommendation from the agent
         agent_output = plant_agent_instance.get_recommendation(
             user_message=request.message,
-            user_id=request.user_id 
-            # session_id could be used by the agent for conversation history if implemented
+            user_id=request.user_id,
+            session_id=request.session_id,
         )
         
         # Ensure the output conforms to the ChatResponse Pydantic model
@@ -141,10 +143,84 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    """Simple health check endpoint."""
-    # Could add checks for DB connection, LLM accessibility etc.
-    return {"status": "healthy", "firebase_initialized": bool(FirebaseConfig._db)}
+    return {
+        "status": "healthy",
+        "firebase_initialized": bool(FirebaseConfig._db),
+        "agent_stats": get_stats(),
+    }
 
 
-# To run this FastAPI application (from the plant-chatbot/backend directory):
+@app.get("/admin/stats")
+async def admin_stats():
+    """Aggregated agent performance stats: volume, error rate, latency, tool split."""
+    stats = get_stats()
+    total = stats.get("total_queries", 0)
+
+    return {
+        "overview": {
+            "total_queries": total,
+            "errors": stats.get("errors", 0),
+            "error_rate_pct": round((stats["errors"] / total * 100) if total > 0 else 0, 2),
+            "avg_latency_ms": round(stats.get("avg_latency_ms", 0), 1),
+        },
+        "tool_usage": {
+            "rag_tool_calls": stats.get("rag_tool_calls", 0),
+            "firestore_tool_calls": stats.get("firestore_tool_calls", 0),
+            "rag_pct": round((stats["rag_tool_calls"] / total * 100) if total > 0 else 0, 1),
+        },
+        "log_file": stats.get("log_file", ""),
+    }
+
+
+@app.get("/admin/logs")
+async def admin_logs(n: int = 20, session_id: Optional[str] = None):
+    """
+    Recent interaction logs.
+    Query params:
+      n          — how many recent records to return (default 20, max 100)
+      session_id — filter to a specific session (optional)
+    """
+    n = min(n, 100)
+    records = get_recent_interactions(n=n)
+
+    if session_id:
+        records = [r for r in records if r.get("session_id") == session_id]
+
+    return {"count": len(records), "records": records}
+
+
+@app.get("/admin/tools-breakdown")
+async def admin_tools_breakdown():
+    """Per-tool call frequency across all logged interactions."""
+    from pathlib import Path
+    import json as _json
+
+    log_path = Path("eval_logs/interactions.jsonl")
+    if not log_path.exists():
+        return {"error": "No log file found yet. Run some queries first."}
+
+    tool_counts: dict[str, int] = {}
+    total = 0
+
+    try:
+        for line in log_path.read_text(encoding="utf-8").strip().splitlines():
+            if not line:
+                continue
+            record = _json.loads(line)
+            total += 1
+            for tool in record.get("tools_used", []):
+                tool_counts[tool] = tool_counts.get(tool, 0) + 1
+    except Exception as e:
+        return {"error": str(e)}
+
+    sorted_tools = sorted(tool_counts.items(), key=lambda x: x[1], reverse=True)
+
+    return {
+        "total_interactions_logged": total,
+        "tool_call_counts": dict(sorted_tools),
+        "tool_call_totals": sum(tool_counts.values()),
+    }
+
+
+# To run this FastAPI application:
 # uvicorn main:app --reload

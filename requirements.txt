@@ -8,3 +8,7 @@ pydantic==2.5.3
 python-dotenv==1.0.0
 python-multipart==0.0.6
 vercel
+
+# RAG additions
+chromadb==0.4.22
+langchain-chroma==0.1.0

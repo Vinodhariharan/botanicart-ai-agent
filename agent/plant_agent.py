@@ -3,6 +3,8 @@ from langchain.agents import create_react_agent, AgentExecutor
 from langchain.tools import Tool
 from langchain.prompts import PromptTemplate
 from tools.firestore_tools import FirestoreProductTool, FirestoreCareGuideTool, FirestoreCategoryTool
+from tools.rag_tool import RAG_SEARCH_TOOL, RAG_PET_SAFE_TOOL
+from tools.eval_logger import log_interaction, InteractionTimer
 import json
 import re
 from typing import Dict, List, Any
@@ -24,19 +26,26 @@ class PlantRecommendationAgent:
         self.tools = [
             Tool(
                 name="search_products",
-                description="Search for plant products. ALWAYS use this tool first for plant recommendations. Use broad keywords initially, then narrow if needed. Examples: 'low light plants', 'beginner plants', 'pet safe succulents', 'under $30'.",
+                description=(
+                    "Search BotaniCart's live product catalog in Firestore. Use this for live "
+                    "price, stock availability, filtering by category, type, or price range. "
+                    "Returns real-time product data with current prices and stock. "
+                    "Do NOT use for general plant knowledge, care tips, or suitability questions."
+                ),
                 func=self.product_tool.search_products
             ),
             Tool(
                 name="get_care_guides",
-                description="Get plant care instructions. Use after finding products or when asked about plant care. Include plant names or care topics.",
+                description="Get structured Firestore care content for known plant names. Use after finding products or when asked for specific plant care steps.",
                 func=self.care_tool.get_care_guides
             ),
             Tool(
                 name="get_categories",
                 description="Get available product categories. Use when customer wants to explore options or when no specific products found.",
                 func=self.category_tool.get_categories
-            )
+            ),
+            RAG_SEARCH_TOOL,
+            RAG_PET_SAFE_TOOL,
         ]
         
         self.prompt = PromptTemplate.from_template("""
@@ -50,23 +59,20 @@ CRITICAL INSTRUCTIONS:
 5. Provide specific product recommendations with prices and care tips
 6. Include care guidance when relevant
 
-Your tools provide real-time data from our inventory:
-- search_products: Find plants matching customer needs (use broad terms first)
-- get_care_guides: Get detailed care instructions 
-- get_categories: Browse available plant types
+## Tool routing rules
 
-SEARCH STRATEGY:
-- Start with broad terms: "indoor plants", "low light", "beginner"
-- Then try specific terms: "succulents", "air purifying", "pet safe"
-- Include budget if mentioned: "under $50", "budget plants"
-- Try multiple searches to find the best matches
+- search_products: live inventory — price, stock, category/price filters
+- get_care_guides: structured Firestore care content for known plants
+- get_categories: list available product categories
+- plant_knowledge_search: semantic questions — care tips, troubleshooting,
+  "best plant for X", beginner advice, seasonal guidance, general plant info
+- pet_safe_plant_search: ONLY when user mentions cats, dogs, or pet safety
 
-RESPONSE FORMAT:
-- Lead with product recommendations when found
-- Include prices, care level, and key features
-- Mention pet safety when relevant
-- Provide care tips or guide links
-- Ask follow-up questions to refine recommendations
+When a question could use either RAG or Firestore, prefer plant_knowledge_search
+first for the knowledge context, then search_products if product details needed.
+
+Always provide warm, expert responses tailored to Indian home conditions.
+Reference Chennai, Bengaluru, or Indian climate when relevant.
 
 You have access to these tools: {tools}
 
@@ -99,56 +105,76 @@ Customer message: {input}
             return_intermediate_steps=True
         )
     
-    def get_recommendation(self, user_message: str, user_id: str = None) -> Dict[str, Any]:
+    def get_recommendation(self, user_message: str, user_id: str = None, session_id: str = None) -> Dict[str, Any]:
         """Process user message and return recommendations"""
-        try:
-            # Execute agent with enhanced error handling
-            response = self.executor.invoke({
-                "input": user_message
-            })
-            
-            # Parse the response to extract structured data
-            agent_response = response.get('output', '')
-            
-            # Extract products and care guides from the agent's tool usage
-            products = self._extract_products_from_agent_response(response)
-            care_guides = self._extract_care_guides_from_agent_response(response)
-            
-            # If no products found but agent didn't search, try a fallback search
-            if not products and not self._agent_searched_products(response):
-                products = self._fallback_product_search(user_message)
-            
-            # Understand what the user was looking for
-            query_analysis = self._analyze_user_query(user_message)
-            
-            # Generate suggested actions
-            suggested_actions = self._generate_suggested_actions(user_message, products, care_guides, agent_response)
-            
-            # Calculate confidence score (more lenient)
-            confidence = self._calculate_confidence(user_message, products, care_guides, agent_response)
-            
-            return {
-                "response": agent_response,
-                "product_recommendations": products,
-                "care_guides": care_guides,
-                "suggested_actions": suggested_actions,
-                "confidence_score": confidence,
-                "query_understood": query_analysis
-            }
-            
-        except Exception as e:
-            print(f"Agent execution error: {str(e)}")
-            # Fallback: try direct product search
-            fallback_products = self._fallback_product_search(user_message)
-            
-            return {
-                "response": "I found some plants that might interest you! Let me know if you'd like more specific recommendations or have questions about plant care.",
-                "product_recommendations": fallback_products,
-                "care_guides": [],
-                "suggested_actions": self._generate_fallback_actions(user_message),
-                "confidence_score": 0.6 if fallback_products else 0.3,
-                "query_understood": self._analyze_user_query(user_message)
-            }
+        tools_used = []
+        response_dict = {}
+
+        with InteractionTimer() as timer:
+            try:
+                # Execute agent with enhanced error handling
+                response = self.executor.invoke({
+                    "input": user_message
+                })
+
+                # Extract tools used from intermediate steps
+                for step in response.get("intermediate_steps", []):
+                    if step and hasattr(step[0], "tool"):
+                        tools_used.append(step[0].tool)
+
+                # Parse the response to extract structured data
+                agent_response = response.get('output', '')
+
+                # Extract products and care guides from the agent's tool usage
+                products = self._extract_products_from_agent_response(response)
+                care_guides = self._extract_care_guides_from_agent_response(response)
+
+                # If no products found but agent didn't search, try a fallback search
+                if not products and not self._agent_searched_products(response):
+                    products = self._fallback_product_search(user_message)
+
+                # Understand what the user was looking for
+                query_analysis = self._analyze_user_query(user_message)
+
+                # Generate suggested actions
+                suggested_actions = self._generate_suggested_actions(user_message, products, care_guides, agent_response)
+
+                # Calculate confidence score (more lenient)
+                confidence = self._calculate_confidence(user_message, products, care_guides, agent_response)
+
+                response_dict = {
+                    "response": agent_response,
+                    "product_recommendations": products,
+                    "care_guides": care_guides,
+                    "suggested_actions": suggested_actions,
+                    "confidence_score": confidence,
+                    "query_understood": query_analysis
+                }
+
+            except Exception as e:
+                print(f"Agent execution error: {str(e)}")
+                # Fallback: try direct product search
+                fallback_products = self._fallback_product_search(user_message)
+
+                response_dict = {
+                    "response": "I found some plants that might interest you! Let me know if you'd like more specific recommendations or have questions about plant care.",
+                    "product_recommendations": fallback_products,
+                    "care_guides": [],
+                    "suggested_actions": self._generate_fallback_actions(user_message),
+                    "confidence_score": 0.6 if fallback_products else 0.3,
+                    "query_understood": self._analyze_user_query(user_message)
+                }
+
+        log_interaction(
+            query=user_message,
+            response=response_dict.get("response", ""),
+            tools_used=tools_used,
+            latency_ms=timer.elapsed_ms,
+            session_id=session_id,
+            error=None,
+        )
+
+        return response_dict
     
     def _agent_searched_products(self, response: Dict) -> bool:
         """Check if the agent actually used the search_products tool"""
